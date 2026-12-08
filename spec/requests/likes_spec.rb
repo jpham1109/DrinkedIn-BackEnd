@@ -40,11 +40,34 @@ RSpec.describe 'Likes', type: :request do
         expect(body['errors'][0]['code']).to eq('not_found')
       end
 
-      it 'allows an editor to like it' do
-        post '/likes', params: { liked_cocktail_id: draft.id }, headers: auth_headers_for(create(:user, :editor))
-        expect(response).to have_http_status(:ok)
-        expect(Like.last.liked_cocktail_id).to eq(draft.id)
+      # ai/editorial-controls-plan.md §2.6 (BE-1) — no new likes on
+      # drafts, editors included. Editors can see the draft, so they get
+      # an explanatory 422 rather than the concealing 404.
+      it 'refuses an editor with 422 cocktail_not_published and creates no like' do
+        expect do
+          post '/likes', params: { liked_cocktail_id: draft.id }, headers: auth_headers_for(create(:user, :editor))
+        end.not_to change(Like, :count)
+        expect(response).to have_http_status(:unprocessable_entity)
+        expect(JSON.parse(response.body)['errors'][0]['code']).to eq('cocktail_not_published')
       end
+
+      it 'creates no like for a non-editor either' do
+        expect do
+          post '/likes', params: { liked_cocktail_id: draft.id }, headers: auth_headers_for(user)
+        end.not_to change(Like, :count)
+        expect(response).to have_http_status(:not_found)
+      end
+
+      it 'returns 401 for an anonymous request' do
+        post '/likes', params: { liked_cocktail_id: draft.id }
+        expect(response).to have_http_status(:unauthorized)
+      end
+    end
+
+    it 'still lets an editor like a published cocktail' do
+      post '/likes', params: { liked_cocktail_id: cocktail.id }, headers: auth_headers_for(create(:user, :editor))
+      expect(response).to have_http_status(:ok)
+      expect(Like.last.liked_cocktail_id).to eq(cocktail.id)
     end
 
     it 'returns 404 for a nonexistent cocktail id' do
@@ -109,6 +132,16 @@ RSpec.describe 'Likes', type: :request do
       it 'destroys the like' do
         delete "/likes/#{like.id}", headers: auth_headers_for(owner)
         expect(response).to have_http_status(:no_content)
+      end
+
+      # BE-1 blocks new likes on drafts but never unliking: `cocktail`
+      # here is a draft.
+      it 'unlikes a draft, including for an editor' do
+        editor = create(:user, :editor)
+        editor_like = create(:like, liker: editor, liked_cocktail: cocktail)
+        delete "/likes/#{editor_like.id}", headers: auth_headers_for(editor)
+        expect(response).to have_http_status(:no_content)
+        expect(Like.exists?(editor_like.id)).to be(false)
       end
     end
 

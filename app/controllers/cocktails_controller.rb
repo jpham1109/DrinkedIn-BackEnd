@@ -39,21 +39,11 @@ class CocktailsController < ApplicationController
   # Cocktail's publish-gated validations (creator attribution + recipe
   # completeness).
   def publish
-    @cocktail.published_at ||= Time.current
-    if @cocktail.save
-      render_success(@cocktail)
-    else
-      render_validation_errors(@cocktail)
-    end
+    save_under_row_lock { @cocktail.published_at ||= Time.current }
   end
 
   def unpublish
-    @cocktail.published_at = nil
-    if @cocktail.save
-      render_success(@cocktail)
-    else
-      render_validation_errors(@cocktail)
-    end
+    save_under_row_lock { @cocktail.published_at = nil }
   end
 
   def create
@@ -78,28 +68,43 @@ class CocktailsController < ApplicationController
   end
 
   def update
-    updated_params = cocktail_params.except(:photo)
-    updated_params[:ingredients] = @ingredients_array if cocktail_params[:ingredients].present?
-    @cocktail.assign_attributes(updated_params)
-
-    if cocktail_params[:photo].present?
-      upload_errors = @cocktail.image_upload_errors(cocktail_params[:photo])
+    photo = cocktail_params[:photo]
+    if photo.present?
+      # Checks only the uploaded file itself, so it runs before taking
+      # the row lock rather than holding the lock for a rejected upload.
+      upload_errors = @cocktail.image_upload_errors(photo)
       return render_upload_errors(upload_errors) if upload_errors.any?
-
-      @cocktail.attach_image(cocktail_params[:photo])
     end
 
-    if @cocktail.save
-      ProcessImageVariantJob.perform_later(@cocktail) if cocktail_params[:photo].present?
-      render_success(@cocktail)
-    else
-      render_validation_errors(@cocktail)
+    saved = save_under_row_lock do
+      updated_params = cocktail_params.except(:photo)
+      updated_params[:ingredients] = @ingredients_array if cocktail_params[:ingredients].present?
+      @cocktail.assign_attributes(updated_params)
+      @cocktail.attach_image(photo) if photo.present?
     end
+    ProcessImageVariantJob.perform_later(@cocktail) if saved && photo.present?
   end
 
+  # ai/editorial-controls-plan.md §2.6 (BE-1) — only an unpublished
+  # cocktail with no Like rows may be deleted. Checked against real
+  # rows, never likes_count (never backfilled, so unreliable). Enforced
+  # here rather than in a model callback so DELETE /me's
+  # `User#cocktails dependent: :destroy` cascade is unchanged.
+  #
+  # The check and the delete run under one row lock (see
+  # save_under_row_lock), the same lock LikesController#create takes, so
+  # neither a concurrent publish nor a concurrent like can land between
+  # the check and the delete.
   def destroy
-    @cocktail.destroy
+    refusal = @cocktail.with_lock { deletion_refusal || (@cocktail.destroy! && nil) }
+    return render_deletion_refusal(refusal) if refusal
+
     head :no_content
+  rescue ActiveRecord::RecordNotFound
+    # Deleted by a concurrent request between find_cocktail and the lock.
+    render_not_found
+  rescue ActiveRecord::RecordNotDestroyed
+    render_deletion_refusal("This cocktail can't be deleted.")
   end
 
   private
@@ -109,19 +114,61 @@ class CocktailsController < ApplicationController
   # client-supplied, never mutable after creation, see #create above);
   # the latter is only ever changed via the dedicated #publish/
   # #unpublish actions, never through this general-purpose update.
+  #
+  # ingredients is permitted both as a scalar (the legacy comma-separated
+  # string the current frontend sends) and as an array of strings
+  # (ai/decisions.md #38 item 2), e.g. multipart `cocktail[ingredients][]`.
   def cocktail_params
     params.require(:cocktail).permit(
       :id, :name, :description, :execution, :ingredients, :category_id, :photo,
-      :creator_user_id, :creator_name, :creator_unknown
+      :creator_user_id, :creator_name, :creator_unknown, ingredients: []
     )
   end
 
+  # Legacy string: split on commas exactly as before (unchanged
+  # behavior). Array: each entry is one ingredient — order kept, commas
+  # inside an entry kept, surrounding whitespace trimmed, blank entries
+  # dropped. No further normalization.
   def convert_to_array
-    @ingredients_array = if cocktail_params[:ingredients].instance_of?(String)
-                           cocktail_params[:ingredients].split(',').map(&:strip)
-                         else
-                           cocktail_params[:ingredients]
+    raw = cocktail_params[:ingredients]
+    @ingredients_array = case raw
+                         when String then raw.split(',').map(&:strip)
+                         when Array then raw.map { |entry| entry.to_s.strip }.reject(&:empty?)
+                         else raw
                          end
+  end
+
+  # Called under the row lock: published? is fresh, and likes.exists?
+  # counts real rows (never likes_count). nil means deletable.
+  def deletion_refusal
+    return "Published cocktails can't be deleted. Unpublish it first." if @cocktail.published?
+
+    "This cocktail has likes, so it can't be deleted." if @cocktail.likes.exists?
+  end
+
+  def render_deletion_refusal(message)
+    render_error(code: 'deletion_not_allowed', message:, status: :unprocessable_entity)
+  end
+
+  # ai/editorial-controls-plan.md §2.6 (BE-1) — every write that a
+  # publication or deletion rule depends on (publish, unpublish, update,
+  # destroy, and LikesController#create) holds a row lock on the
+  # cocktail from its check to its write. with_lock re-reads the row
+  # under SELECT ... FOR UPDATE inside a transaction, so validations
+  # (including the publish-gated ones) run against current data, not the
+  # copy find_cocktail loaded. Changes are applied inside the block
+  # because a record can't be locked with unsaved changes.
+  def save_under_row_lock
+    saved = @cocktail.with_lock do
+      yield
+      @cocktail.save
+    end
+    saved ? render_success(@cocktail) : render_validation_errors(@cocktail)
+    saved
+  rescue ActiveRecord::RecordNotFound
+    # Deleted by a concurrent request between find_cocktail and the lock.
+    render_not_found
+    false
   end
 
   # Publication-lifecycle workstream (2026-11-18) — any response that

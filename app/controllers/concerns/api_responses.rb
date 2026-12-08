@@ -13,8 +13,14 @@ module ApiResponses
   # ai/v1-redesign-plan.md's users.email workstream, 2026-11-19). Omitted
   # by every other caller, unchanged — behavior stays byte-identical to
   # before this option existed.
-  def render_success(resource, status: :ok, meta: nil, serializer: nil)
-    payload = { data: serialized(resource, serializer:) }
+  #
+  # scope: optional viewer, exposed to serializers as `current_user` —
+  # the same name AMS's own controller integration uses for plain
+  # `render json:`. Passed only for the account's own representation
+  # (GET /me), so it is scoped to its viewer like PATCH /me already is
+  # (ai/editorial-controls-plan.md BE-1). Omitted everywhere else.
+  def render_success(resource, status: :ok, meta: nil, serializer: nil, scope: nil)
+    payload = { data: serialized(resource, serializer:, scope:) }
     payload[:meta] = meta unless meta.nil?
     render json: payload, status: status
   end
@@ -47,11 +53,12 @@ module ApiResponses
 
   private
 
-  def serialized(resource, serializer: nil)
+  def serialized(resource, serializer: nil, scope: nil)
     if resource.is_a?(ActiveRecord::Base) ||
        resource.is_a?(ActiveRecord::Relation) ||
        (resource.is_a?(Array) && resource.first.is_a?(ActiveRecord::Base))
       options = serializer ? { serializer: } : {}
+      options.merge!(scope:, scope_name: :current_user) if scope
       ActiveModelSerializers::SerializableResource.new(resource, **options).as_json
     else
       resource

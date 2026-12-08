@@ -13,7 +13,12 @@ class SessionsController < ApplicationController
   # AccountSerializer's enriched followed_users/following_users
   # (confirmed via a query-count spec).
   def show
-    render_success(User.with_follow_identities.find(current_user.id), serializer: AccountSerializer)
+    # Scoped to the viewer, an editor's own account includes draft ids
+    # and draft likes — the same no-store rule as any response that can
+    # carry editor-only data (CocktailsController#set_draft_cache_headers).
+    response.headers['Cache-Control'] = 'private, no-store' if current_user.editor?
+    render_success(User.with_follow_identities.find(current_user.id), serializer: AccountSerializer,
+                                                                      scope: current_user)
   end
 
   # PR 1's skip_forgery_protection only: :create is removed here (PR 2) —

@@ -8,8 +8,13 @@
 # email-free; this just adds the one field on top of it. AMS subclasses
 # accumulate attributes/associations from the parent, so every existing
 # field/association comes along byte-for-byte.
+#
+# `editor` (ai/decisions.md #38 item 1): the account's own editorial
+# role, so the frontend can show editor controls. Account shape only —
+# never on UserSerializer, BartenderSerializer or follow identities.
+# Read-only: neither user_params nor signup_params permits it.
 class AccountSerializer < UserSerializer
-  attributes :email
+  attributes :email, :editor
 
   # ai/v1-redesign-plan.md's privacy-first-user-discovery workstream
   # (2026-11-23), Step 1 — overrides UserSerializer's inherited
