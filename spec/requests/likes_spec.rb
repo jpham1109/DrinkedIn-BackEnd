@@ -152,4 +152,30 @@ RSpec.describe 'Likes', type: :request do
       end
     end
   end
+
+  # BE-1 independent review, finding 2: GET /likes/:id rendered any like,
+  # including its liked_cocktail_id, with no publication check, so a
+  # like id could reveal that a draft exists. No client uses it (the
+  # frontend's likesSlice only POSTs /likes and DELETEs /likes/:id), so
+  # the route is removed rather than gated, as GET /follows/:id was.
+  describe 'GET /likes/:id (show) - removed' do
+    it 'raises RoutingError for a like on a draft' do
+      like = create(:like, liked_cocktail: create(:cocktail))
+      expect { get "/likes/#{like.id}" }.to raise_error(ActionController::RoutingError)
+    end
+
+    it 'raises RoutingError for an editor too' do
+      like = create(:like, liked_cocktail: create(:cocktail, :published, creator_unknown: true))
+      expect { get "/likes/#{like.id}", headers: auth_headers_for(create(:user, :editor)) }
+        .to raise_error(ActionController::RoutingError)
+    end
+  end
+
+  describe 'PATCH /likes/:id - never an action' do
+    it 'raises RoutingError' do
+      like = create(:like)
+      expect { patch "/likes/#{like.id}", headers: auth_headers_for(like.liker) }
+        .to raise_error(ActionController::RoutingError)
+    end
+  end
 end

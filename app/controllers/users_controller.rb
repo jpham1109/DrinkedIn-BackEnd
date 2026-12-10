@@ -4,6 +4,11 @@ class UsersController < ApplicationController
   wrap_parameters :user,
                   include: %i[full_name username password workplace bartender instagram_account avatar email]
 
+  # An editor's view of a user (index, show) and of their own account
+  # (PATCH /me) includes draft cocktail ids and draft likes, scoped by
+  # UserSerializer#editor_viewing?. See EditorCacheControl.
+  no_store_for_editors only: %i[index show update]
+
   # ai/v1-redesign-plan.md's privacy-first-user-discovery workstream
   # (2026-11-23), Step 3 — Kinpour launches as a private-by-default
   # account model: the public user directory (#index) and an individual

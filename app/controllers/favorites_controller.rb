@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 class FavoritesController < ApplicationController
+  # The nested user (UserSerializer) includes an editor's draft
+  # cocktail ids and draft likes. See EditorCacheControl.
+  no_store_for_editors only: %i[index create]
   before_action :require_login
   before_action :find_favorite, only: %i[destroy]
   before_action :require_favorite_owner, only: %i[destroy]

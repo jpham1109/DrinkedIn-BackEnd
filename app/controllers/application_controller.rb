@@ -5,6 +5,7 @@ class ApplicationController < ActionController::API
   include ActionController::RequestForgeryProtection
   include ApiResponses
   include AuthenticatesRequest
+  include EditorCacheControl
 
   # Session-authenticated (cookie/CSRF-driven) requests are protected;
   # genuinely bearer-authenticated requests are exempt, since a bearer

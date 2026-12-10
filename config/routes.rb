@@ -11,7 +11,13 @@ Rails.application.routes.draw do
   resources :follows, only: %i[create destroy]
   resources :favorites
   resources :workplaces
-  resources :likes
+  # BE-1 independent review, finding 2 (2026-12-10): GET /likes/:id
+  # (show) removed. It rendered any like, including liked_cocktail_id,
+  # with no publication check, so a like id could reveal that a draft
+  # exists. Verified zero consumers: the frontend's likesSlice.js only
+  # POSTs /likes and DELETEs /likes/:id. Unliking (destroy) is
+  # unchanged. update/new/edit never had actions.
+  resources :likes, only: %i[index create destroy]
   resources :categories
   resources :bars
 

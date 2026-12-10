@@ -8,6 +8,10 @@ class CocktailsController < ApplicationController
   # require_cocktail_owner pair. Kinpour's catalog is editor-managed,
   # not self-service: there is no remaining case where an ordinary
   # submitter may create, edit, or delete a cocktail record.
+  # Every action here can return a draft to an editor (reads, and since
+  # the BE-1 independent review also the editorial writes), so all of
+  # them are no-store for an editor. See EditorCacheControl.
+  no_store_for_editors
   before_action :require_editor, only: %i[create update destroy publish unpublish]
   before_action :find_cocktail, only: %i[show update destroy publish unpublish]
   # Publication-lifecycle workstream (2026-11-18) — a draft requested by
@@ -24,12 +28,10 @@ class CocktailsController < ApplicationController
     # Explicit scope, not a default_scope — see Cocktail.published.
     # Authorized editors see drafts too, through this same endpoint.
     cocktails = cocktails.published unless current_user&.editor?
-    set_draft_cache_headers if current_user&.editor?
     render_collection(cocktails)
   end
 
   def show
-    set_draft_cache_headers if current_user&.editor?
     render_success(@cocktail)
   end
 
@@ -115,12 +117,19 @@ class CocktailsController < ApplicationController
   # the latter is only ever changed via the dedicated #publish/
   # #unpublish actions, never through this general-purpose update.
   #
+  # id is deliberately absent too (BE-1 independent review, finding 1):
+  # the database generates it on create and the route supplies it on
+  # update. Permitting it let an update rewrite the primary key, which
+  # breaks URLs and silently orphans likes (no foreign key). The current
+  # frontend's edit form sends id only as a top-level field, for the
+  # URL, which this never read.
+  #
   # ingredients is permitted both as a scalar (the legacy comma-separated
   # string the current frontend sends) and as an array of strings
   # (ai/decisions.md #38 item 2), e.g. multipart `cocktail[ingredients][]`.
   def cocktail_params
     params.require(:cocktail).permit(
-      :id, :name, :description, :execution, :ingredients, :category_id, :photo,
+      :name, :description, :execution, :ingredients, :category_id, :photo,
       :creator_user_id, :creator_name, :creator_unknown, ingredients: []
     )
   end
@@ -169,15 +178,5 @@ class CocktailsController < ApplicationController
     # Deleted by a concurrent request between find_cocktail and the lock.
     render_not_found
     false
-  end
-
-  # Publication-lifecycle workstream (2026-11-18) — any response that
-  # could include editor-only (draft) cocktail data must not be cached
-  # by an intermediate cache. Applied whenever current_user is an
-  # editor, unconditionally — the only condition under which a draft
-  # could ever appear in the response, so no need to inspect the actual
-  # records returned.
-  def set_draft_cache_headers
-    response.headers['Cache-Control'] = 'private, no-store'
   end
 end
