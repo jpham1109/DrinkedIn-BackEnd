@@ -15,9 +15,10 @@ require 'rails_helper'
 # fails (the request acts on the stale read).
 #
 # This needs committed data visible to two connections, so transactional
-# fixtures are off for this file only. Each example joins its lock holder
-# and then deletes exactly the rows it created. An interrupted run can
-# leave those rows behind in the test database.
+# fixtures are off for this file only. Each example stops its lock holder
+# (killing it after a bounded wait) and then deletes exactly the rows it
+# created. An interrupted run can leave those rows behind in the test
+# database.
 RSpec.describe 'Cocktail row locking', type: :request do
   self.use_transactional_tests = false
 
@@ -26,15 +27,13 @@ RSpec.describe 'Cocktail row locking', type: :request do
   let(:holders) { [] }
 
   after do
-    # Join first so no holder still has a lock or an open transaction.
-    # join re-raises a holder's exception; the example already reports it
-    # (via thread.value or the 'lock holder failed' raise), so swallow it
-    # here rather than skip the cleanup below.
-    holders.each do |thread|
-      thread.join(10)
-    rescue StandardError
-      nil
-    end
+    # Stop every holder first so none still has a lock or an open
+    # transaction when the rows are deleted.
+    holders.each { |thread| stop_holder(thread) }
+    # Deleting under a live holder could block on its lock or race its
+    # commit, so leave the rows and fail loudly instead.
+    raise 'a lock holder thread is still running; its rows were not cleaned up' if holders.any?(&:alive?)
+
     cocktail_ids = cocktails.map(&:id)
     Like.where(liked_cocktail_id: cocktail_ids).or(Like.where(liker_id: editor.id)).delete_all
     Cocktail.where(id: cocktail_ids).delete_all
@@ -51,6 +50,9 @@ RSpec.describe 'Cocktail row locking', type: :request do
     holders << Thread.new do
       ActiveRecord::Base.connection_pool.with_connection do |connection|
         Cocktail.transaction do
+          # Bounds every lock wait in the holder, so it can't hang on a
+          # lock held elsewhere and outlive the example.
+          connection.execute("SET LOCAL lock_timeout = '5s'")
           change.call(Cocktail.lock.find(cocktail.id))
           locked << :locked
           blocked_session_observed?(connection, timeout)
@@ -62,6 +64,20 @@ RSpec.describe 'Cocktail row locking', type: :request do
     raise 'lock holder failed before taking the lock' unless locked.pop(timeout: 10) == :locked
 
     holders.last
+  end
+
+  # Waits for a holder to finish; on timeout (join returns nil) kills it,
+  # which rolls its transaction back and returns its connection. join
+  # re-raises a holder's exception; the example already reports it (via
+  # thread.value or the 'lock holder failed' raise), so it is not
+  # raised again here.
+  def stop_holder(thread)
+    return if thread.join(10)
+
+    thread.kill
+    thread.join(5)
+  rescue StandardError
+    nil
   end
 
   # True once a session is blocked by *this* holder's backend, so other

@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 class SessionsController < ApplicationController
+  # GET /me is scoped to its viewer, so an editor's own account includes
+  # draft ids and draft likes. See EditorCacheControl.
+  no_store_for_editors only: :show
   before_action :require_login, only: :show
 
   # AccountSerializer (not the public UserSerializer) — this is always
@@ -13,10 +16,6 @@ class SessionsController < ApplicationController
   # AccountSerializer's enriched followed_users/following_users
   # (confirmed via a query-count spec).
   def show
-    # Scoped to the viewer, an editor's own account includes draft ids
-    # and draft likes — the same no-store rule as any response that can
-    # carry editor-only data (CocktailsController#set_draft_cache_headers).
-    response.headers['Cache-Control'] = 'private, no-store' if current_user.editor?
     render_success(User.with_follow_identities.find(current_user.id), serializer: AccountSerializer,
                                                                       scope: current_user)
   end

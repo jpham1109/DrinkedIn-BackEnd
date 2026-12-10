@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 
 class LikesController < ApplicationController
+  # GET /likes includes likes on drafts for an editor. See
+  # EditorCacheControl.
+  no_store_for_editors only: :index
   before_action :require_login, only: %i[create destroy]
-  before_action :find_like, only: %i[show destroy]
+  before_action :find_like, only: %i[destroy]
   before_action :require_like_owner, only: %i[destroy]
 
   def index
@@ -15,10 +18,6 @@ class LikesController < ApplicationController
     # reappears here if the cocktail is republished.
     @likes = @likes.joins(:liked_cocktail).merge(Cocktail.published) unless current_user&.editor?
     render json: @likes
-  end
-
-  def show
-    render json: @like
   end
 
   # Looks up the cocktail first so a non-editor can't like (or confirm
