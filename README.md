@@ -27,7 +27,7 @@ the project's earlier name, DrinkedIn.
   them, and only published cocktails are public.
 - Editor-only catalog management: create, update, publish, unpublish and
   delete.
-- Accounts with session authentication: sign up, log in, log out, view and
+- Accounts with Rails cookie-based session authentication: sign up, log in, log out, view and
   update your own account.
 - Likes on published cocktails, and follows between members.
 - Cocktail images and member avatars. Uploads are validated, resized in a
@@ -61,7 +61,7 @@ app/
 ├── controllers/
 │   ├── concerns/
 │   │   ├── authenticates_request.rb   current_user, require_login, require_editor
-│   │   ├── api_responses.rb           { data: … } / { error: … } JSON envelope
+│   │   ├── api_responses.rb           { data: … } / { errors: […] } JSON envelope
 │   │   ├── cocktail_lookup.rb         Lookup plus "published, or viewer is an editor"
 │   │   ├── image_delivery.rb          Private image delivery
 │   │   └── editor_cache_control.rb    no-store responses for editors
@@ -77,8 +77,25 @@ spec/                Request, model, job and lib specs
 bin/                 docker-entrypoint, wait-for-migrations
 ```
 
-Every response uses the same JSON envelope: `{ "data": … }` on success and
-`{ "errors": [ { "code", "message", "field"? } ] }` on failure. The main routes, from
+**Response formats.** Responses don't all share one shape:
+
+- **Modern endpoints** use the envelope in
+  [`api_responses.rb`](app/controllers/concerns/api_responses.rb):
+  `{ "data": … }` on success and
+  `{ "errors": [ { "code", "message", "field"? } ] }` on failure. These
+  include sessions, `GET /me`, signup, CSRF, health, cocktails, and the
+  shared authentication, authorization and not-found errors.
+- **Legacy endpoints** still render plain JSON without the envelope. These
+  include categories, likes, follows, `GET /users`, `GET /users/:id`,
+  `PATCH /me`, `DELETE /me`, and the older bar, workplace and favourite
+  resources. Some of their errors take other shapes, such as
+  `{ "error": "Forbidden" }` or a list of message strings.
+- **No-content responses** return `204` with no envelope. Examples: logout,
+  cocktail deletion, unlike and unfollow.
+- **Media routes** return the image bytes in development, or a redirect to a
+  signed URL in production.
+
+The main routes, from
 [`config/routes.rb`](config/routes.rb):
 
 | Area | Routes |
@@ -99,16 +116,23 @@ that the current web client doesn't use.
   `reset_session` runs on login, signup and logout, so each one starts a fresh
   session and a new CSRF secret.
 - Every state-changing request must carry a token from `GET /csrf_token` in
-  the `X-CSRF-Token` header. A missing or invalid token gets a 422
-  `csrf_invalid` response. If the requester also isn't logged in, it gets a
-  401 `authentication_required` instead.
+  the `X-CSRF-Token` header. What happens when the token is missing or
+  invalid depends on the request:
+  - **`POST /login` and `POST /signup`:** always `422 csrf_invalid`.
+  - **Other requests, when the requester isn't logged in:**
+    `401 authentication_required`, so the client is told to log in rather
+    than about the token.
+  - **Other requests, when the requester is logged in:** `422 csrf_invalid`.
 - CORS allows one origin, `CLIENT_URL`, with credentials.
-- The session cookie is `SameSite=Lax` in development. In production, where
-  the web client and the API are on different sites, it is
-  `SameSite=None; Secure`.
-- A bearer-token (JWT) path also exists for a future mobile client. Requests
-  that authenticate this way skip the CSRF check, because they carry no
-  cookie.
+- The session cookie's settings are in
+  [`config/application.rb`](config/application.rb). Production currently sets
+  it to `SameSite=None; Secure`, so it is sent on cross-site requests from
+  the web client. Other environments use `SameSite=Lax`.
+- A bearer-token (JWT) path also exists for a future mobile client. A
+  request skips the CSRF check only when it is successfully authenticated
+  by a valid bearer token, meaning no session user was found and the token
+  resolved to an existing user. A missing, invalid or expired token, or a
+  request authenticated by the session cookie, is still checked.
 
 ### Authorization and publication
 
@@ -125,8 +149,10 @@ that the current web client doesn't use.
     no-store`.
 - Publishing is checked by model validations. A published cocktail must have
   a complete recipe and exactly one form of creator attribution.
-- A published cocktail can't be deleted; it has to be unpublished first. A
-  cocktail with likes can't be deleted either.
+- The editorial delete endpoint, `DELETE /cocktails/:id`, refuses to delete
+  a published cocktail (unpublish it first) or one that has likes. These
+  checks belong to that endpoint only. Other deletions, such as a cocktail
+  removed together with its submitter's account, don't go through them.
 - Publish, unpublish, update and delete each run under a row lock, so two
   requests can't race.
 - Only published cocktails can be liked. Only members who submitted or are
@@ -218,16 +244,20 @@ it on every deploy.
 
 ### 4. Optional: load sample data (destructive)
 
+> **Warning: this task is destructive.** It runs `destroy_all` on every
+> **follow, like, cocktail, user and bar** in your development database, then
+> loads the sample set. Model callbacks also remove the records that depend
+> on those: every user's workplaces and favorites, each bar's workplaces, and
+> the attached cocktail images and avatars. Those files are purged in the
+> background by the worker. Categories are kept. Only run it against a
+> development database whose contents you don't need.
+
 For a populated catalog with sample members, published cocktails, images and
 one editor account:
 
 ```sh
 docker compose exec -e CONFIRM_RESET=yes web bin/rails dev:reset_sample_data
 ```
-
-> **Warning:** this **deletes every user, cocktail, like and follow** in your
-> development database, then loads the sample set. Only use it on a database
-> whose contents you don't need.
 
 The task refuses to run unless all four guards in
 [`lib/dev_sample_data_guard.rb`](lib/dev_sample_data_guard.rb) pass:
@@ -249,18 +279,34 @@ docker compose exec web bin/rails storage:verify
 
 ### Rails credentials
 
-[`config/credentials.yml.enc`](config/credentials.yml.enc) is committed, but
-the key that decrypts it, `config/master.key`, is git-ignored and not part of
-a clone. It holds the signing key for the bearer-token (JWT) path.
+> **Current onboarding limitation:** a fresh clone can't run the full test
+> suite without a key from the maintainer. A separate piece of work is
+> planned to give each environment its own authentication secrets. Until
+> then, the setup below applies.
 
-- **Without it,** the API boots and the web client's whole session-based
-  flow works, but the bearer-token code path and the specs that use it fail.
-- **To run the full test suite,** get the development key from the
-  maintainer and save it as `config/master.key`, or pass it as
+Two different keys are involved:
+
+- **The encryption key**, `config/master.key` (or the `RAILS_MASTER_KEY`
+  environment variable), decrypts the committed
+  [`config/credentials.yml.enc`](config/credentials.yml.enc). It is
+  git-ignored and isn't part of a clone.
+- **The JWT signing key**, `jwt_key`, is stored *inside* those encrypted
+  credentials. The bearer-token path uses it to sign and verify tokens, and
+  so do the spec helpers that build bearer-authenticated requests.
+
+What this means in practice:
+
+- **Without the encryption key,** the credentials can't be decrypted, so
+  there is no JWT signing key. The API still boots and the web client's
+  cookie-session flow works, but the bearer-token path and the many specs
+  that rely on it fail.
+- **To run the full test suite,** get the development encryption key from
+  the maintainer and save it as `config/master.key`, or set it as
   `RAILS_MASTER_KEY` in `.env`.
-- **Production** uses its own key, set as a secret on the hosting platform.
+- **Production** uses its own encryption key, set as a secret on the hosting
+  platform.
 
-Never commit a key.
+Never commit either key.
 
 ## Tests and code quality
 
